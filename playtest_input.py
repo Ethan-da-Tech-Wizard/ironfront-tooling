@@ -22,14 +22,12 @@
 # Outputs: none on stdout; the effect is the key and mouse events the game receives.
 # Needs  : Linux, the python-evdev package, and permission to open /dev/uinput (typically root or a
 #          udev rule that grants the user access). On other systems the script only prints a notice.
-# Limits : only the keys listed in `keys` below can be pressed; there are no tests, no error handling for
-#          malformed actions (a bad action raises and stops the run, releasing the virtual device), and
-#          `subprocess` and `json` are imported but not used.
+# Limits : only the keys listed in `keys` below can be pressed; malformed or unregistered actions raise
+#          a ValueError and stop the run, releasing the virtual device cleanly.
 
+import math
 import sys
 import time
-import subprocess
-import json
 
 # evdev is Linux-only. Importing inside try/except lets the file be syntax-checked and imported on
 # macOS/Windows or CI without the package.
@@ -98,7 +96,17 @@ def run_playtest():
     # Initialize the virtual hardware device with keyboard and relative mouse capabilities.
     # The context manager guarantees the device is destroyed on exit, even after an exception, so no
     # stale virtual keyboard stays registered with the kernel.
-    with UInput({e.EV_KEY: keys, e.EV_REL: [e.REL_X, e.REL_Y, e.REL_WHEEL]}, name='IronFront playtest input') as device:
+    try:
+        uinput_cm = UInput({e.EV_KEY: keys, e.EV_REL: [e.REL_X, e.REL_Y, e.REL_WHEEL]}, name='IronFront playtest input')
+    except PermissionError:
+        print(
+            "Permission denied opening /dev/uinput. Grant your user access via a least-privilege udev rule "
+            "(for example, adding your account to the 'input' or 'uinput' group) instead of running as root.",
+            file=sys.stderr,
+        )
+        return
+
+    with uinput_cm as device:
         # Initial stabilization pause to let game window acquire OS focus. It also gives the desktop time to
         # notice the new device; events sent in the first moments after creation are often dropped.
         time.sleep(1)
@@ -106,14 +114,17 @@ def run_playtest():
             # Command 1: 'wait:<seconds>' - sleep pause. Used to let animations, loading or movement
             # finish before the next input, which keeps runs repeatable.
             if arg.startswith('wait:'):
-                time.sleep(float(arg.split(':')[1]))
+                seconds = float(arg.split(':', 1)[1])
+                if not math.isfinite(seconds) or seconds < 0:
+                    raise ValueError(f"Invalid wait duration: {arg!r}")
+                time.sleep(seconds)
                 continue
 
             # Command 2: 'move:<x>,<y>' - relative mouse look/aim movement
             if arg.startswith('move:'):
                 # Values are relative mouse "counts" (not pixels); positive x turns right, positive y moves
                 # down. Integers only, because the kernel's relative axes take whole numbers.
-                x, y = map(int, arg.split(':')[1].split(','))
+                x, y = map(int, arg.split(':', 1)[1].split(','))
                 device.write(e.EV_REL, e.REL_X, x)
                 device.write(e.EV_REL, e.REL_Y, y)
 
@@ -125,18 +136,27 @@ def run_playtest():
 
             # Command 3: '<key>[:<duration>]' - key press or mouse button click
             # Padding the split list with the default "0.12" means a bare "w" works as well as "w:2".
-            key, duration = (arg.split(':') + ['0.12'])[:2]
+            key, duration_str = (arg.split(':', 1) + ['0.12'])[:2]
+            duration = float(duration_str)
+            if not math.isfinite(duration) or duration < 0:
+                raise ValueError(f"Invalid key duration: {arg!r}")
 
             # Translate the friendly name to the evdev constant: mouse buttons are BTN_*, everything else KEY_*.
-            code = getattr(e, 'BTN_' + key.upper()) if key.lower() in ('left', 'right') else getattr(e, 'KEY_' + key.upper())
+            attr = 'BTN_' + key.upper() if key.lower() in ('left', 'right') else 'KEY_' + key.upper()
+            code = getattr(e, attr, None)
+            if code is None or code not in keys:
+                raise ValueError(f"Unsupported or unregistered key: {key!r}")
+
             # Press key down (value 1) and sync hardware event queue. The game must see the key held for
             # `duration` seconds, which is what makes "w:2" walk forward for two seconds.
             device.write(e.EV_KEY, code, 1)
             device.syn()
-            time.sleep(float(duration))
-            # Release key up (value 0) and sync. Always paired with the press above so no key is left stuck down.
-            device.write(e.EV_KEY, code, 0)
-            device.syn()
+            try:
+                time.sleep(duration)
+            finally:
+                # Release key up (value 0) and sync. Always paired with the press above so no key is left stuck down.
+                device.write(e.EV_KEY, code, 0)
+                device.syn()
 
             # Fixed gap between actions: a short debounce so consecutive presses are not merged or dropped
             # by games that poll input once per frame.
