@@ -25,16 +25,28 @@ Action grammar:
 
 ## Start here
 
-- [playtest_input.py](playtest_input.py) — Send short test inputs to the focused Unreal playtest through Linux `uinput`.
+- [playtest_input.py](playtest_input.py) — Send validated, timed keyboard and mouse actions to the focused Unreal playtest through Linux `uinput` (supports `--help` and `--dry-run`).
+- [tests/test_playtest_input.py](tests/test_playtest_input.py) — Unit tests covering action grammar validation, allowlist enforcement, dry-run output, and synchronized event emission.
 
 [Detailed setup, usage, and development notes](PROJECT_NOTES.md) preserve the previous project documentation.
+
+## Verification
+
+```bash
+python3 -m compileall -q .
+python3 -m unittest discover -s tests -v
+python3 playtest_input.py --dry-run wait:0.5 w:1.5 move:40,-10 left enter
+```
+
+![Verified unit test and dry-run terminal output](docs/assets/verified-run.png)
 
 ## Repository layout
 
 | Path | Role |
 | --- | --- |
-| [playtest_input.py](playtest_input.py) | Linux `uinput`/`evdev` playtest input driver. |
-| [docs/](docs/) | Project documentation, decisions, and reference material (5 tracked entries). |
+| [playtest_input.py](playtest_input.py) | Linux `uinput`/`evdev` playtest input driver with allowlisted keys and `--dry-run`. |
+| [tests/](tests/) | Standard-library `unittest` suite verifying parsing, bounds checks, and event sync. |
+| [docs/](docs/) | Project documentation, verified run screenshot, and reference material. |
 | [SECURITY.md](SECURITY.md) | Vulnerability reporting and `uinput`/`evdev` trust boundary. |
 
 ## Scope and trust boundary

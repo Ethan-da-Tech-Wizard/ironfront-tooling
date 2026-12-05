@@ -19,24 +19,56 @@
 #
 # Inputs : positional command-line "actions", executed left to right (grammar in run_playtest below).
 #          Example: python3 playtest_input.py wait:2 w:1.5 move:40,-10 left enter
-# Outputs: none on stdout; the effect is the key and mouse events the game receives.
+#          Use --dry-run to validate and preview parsed actions without touching /dev/uinput.
+# Outputs: none on stdout during live injection (or parsed action summary with --dry-run); the effect
+#          in live mode is the key and mouse events the game receives.
 # Needs  : Linux, the python-evdev package, and permission to open /dev/uinput (typically root or a
-#          udev rule that grants the user access). On other systems the script only prints a notice.
-# Limits : only the keys listed in `keys` below can be pressed; malformed or unregistered actions raise
-#          a ValueError and stop the run, releasing the virtual device cleanly.
+#          udev rule that grants the user access). On other systems the script prints a notice unless
+#          invoked with --dry-run or --help.
+# Limits : only the keys listed in `SUPPORTED_KEY_NAMES` / `keys` below can be pressed.
 
+import argparse
 import math
 import sys
 import time
 
-# evdev is Linux-only. Importing inside try/except lets the file be syntax-checked and imported on
-# macOS/Windows or CI without the package.
+# evdev is Linux-only. Importing inside try/except lets the file be syntax-checked, tested, and
+# dry-run on macOS/Windows or CI without the package.
 try:
     from evdev import UInput, ecodes as e
 except ImportError:
     # Fall back to None markers; run_playtest() checks them and explains the problem instead of crashing.
     UInput = None
     e = None
+
+# Explicit allowlist of supported action key/button names mapped to evdev ecode attribute names.
+# Using an explicit allowlist prevents arbitrary getattr() lookups on evdev.ecodes and guarantees
+# every accepted action corresponds to a key capability registered on the virtual uinput device.
+SUPPORTED_KEY_ECODES = {
+    "enter": "KEY_ENTER",
+    "esc": "KEY_ESC",
+    "w": "KEY_W",
+    "a": "KEY_A",
+    "s": "KEY_S",
+    "d": "KEY_D",
+    "1": "KEY_1",
+    "2": "KEY_2",
+    "3": "KEY_3",
+    "4": "KEY_4",
+    "g": "KEY_G",
+    "r": "KEY_R",
+    "e": "KEY_E",
+    "q": "KEY_Q",
+    "tab": "KEY_TAB",
+    "leftshift": "KEY_LEFTSHIFT",
+    "space": "KEY_SPACE",
+    "c": "KEY_C",
+    "left": "BTN_LEFT",
+    "right": "BTN_RIGHT",
+}
+
+MAX_DURATION_SECONDS = 300.0
+MAX_MOVE_DELTA = 10000
 
 # Hardware key codes registered to the virtual uinput device
 # These ecodes define the input capability bitmask advertised to the Linux kernel.
@@ -45,23 +77,143 @@ except ImportError:
 # The list is the game's complete control set: Enter/Esc for menus, WASD for movement, number keys,
 # G/R/E/Q/C/Tab/Shift/Space for in-game actions, and the left/right mouse buttons. A key that is not
 # registered here cannot be sent later, because the kernel rejects events the device never declared.
-# Add a code to this list before using a new key in an action.
+# Add a code to SUPPORTED_KEY_ECODES above before using a new key in an action.
 if e:
-    keys = [
-        e.KEY_ENTER, e.KEY_ESC, e.KEY_W, e.KEY_A, e.KEY_S, e.KEY_D,
-        e.KEY_1, e.KEY_2, e.KEY_3, e.KEY_4, e.KEY_G, e.KEY_R, e.KEY_E,
-        e.KEY_Q, e.KEY_TAB, e.KEY_LEFTSHIFT, e.KEY_SPACE, e.KEY_C,
-        e.BTN_LEFT, e.BTN_RIGHT
-    ]
+    keys = [getattr(e, ecode_name) for ecode_name in SUPPORTED_KEY_ECODES.values()]
 else:
     # Without evdev there are no ecodes; an empty list keeps the module importable.
     keys = []
 
 
-def run_playtest():
+def _parse_duration(raw_value, label):
+    """Parse and validate a finite, non-negative duration in seconds."""
+    try:
+        seconds = float(raw_value)
+    except ValueError as exc:
+        raise ValueError(f"Invalid {label} duration: {raw_value!r}") from exc
+    if not math.isfinite(seconds) or seconds < 0 or seconds > MAX_DURATION_SECONDS:
+        raise ValueError(
+            f"{label.capitalize()} duration must be between 0 and {MAX_DURATION_SECONDS} seconds, got {raw_value!r}"
+        )
+    return seconds
+
+
+def parse_action(arg):
+    """Parse and validate a single CLI action token into a structured tuple.
+
+    Returns:
+        ("wait", seconds)
+        ("move", x, y)
+        ("key", ecode_name, duration)
+    """
+    if not arg or not isinstance(arg, str):
+        raise ValueError("Action must be a non-empty string.")
+
+    if arg.startswith("wait:"):
+        parts = arg.split(":")
+        if len(parts) != 2 or not parts[1]:
+            raise ValueError(f"Malformed wait action: {arg!r} (expected wait:<seconds>)")
+        return ("wait", _parse_duration(parts[1], "wait"))
+
+    if arg.startswith("move:"):
+        parts = arg.split(":")
+        if len(parts) != 2 or not parts[1]:
+            raise ValueError(f"Malformed move action: {arg!r} (expected move:<x>,<y>)")
+        coords = parts[1].split(",")
+        if len(coords) != 2:
+            raise ValueError(f"Malformed move coordinates: {arg!r} (expected move:<x>,<y>)")
+        try:
+            x, y = int(coords[0]), int(coords[1])
+        except ValueError as exc:
+            raise ValueError(f"Move coordinates must be integers: {arg!r}") from exc
+        if abs(x) > MAX_MOVE_DELTA or abs(y) > MAX_MOVE_DELTA:
+            raise ValueError(
+                f"Move delta out of range (-{MAX_MOVE_DELTA}..{MAX_MOVE_DELTA}): {arg!r}"
+            )
+        return ("move", x, y)
+
+    parts = arg.split(":")
+    if len(parts) > 2 or not parts[0]:
+        raise ValueError(f"Malformed key action: {arg!r} (expected <key>[:<duration>])")
+    key_name = parts[0].lower()
+    if key_name not in SUPPORTED_KEY_ECODES:
+        allowed = ", ".join(sorted(SUPPORTED_KEY_ECODES))
+        raise ValueError(f"Unsupported key {parts[0]!r}. Allowed keys: {allowed}")
+    duration = _parse_duration(parts[1], "key") if len(parts) == 2 else 0.12
+    return ("key", SUPPORTED_KEY_ECODES[key_name], duration)
+
+
+def parse_actions(args):
+    """Parse and validate a sequence of CLI action tokens."""
+    return [parse_action(arg) for arg in args]
+
+
+def build_arg_parser():
+    """Build the CLI argument parser for playtest_input."""
+    parser = argparse.ArgumentParser(
+        prog="playtest_input.py",
+        description=(
+            "Headless automated gameplay testing input driver for Linux uinput. "
+            "Executes timed keyboard and mouse actions left-to-right."
+        ),
+        epilog=(
+            "Action grammar:\n"
+            "  wait:<seconds>      Sleep pause between steps (0..300s)\n"
+            "  move:<x>,<y>        Relative mouse delta (-10000..10000)\n"
+            "  <key>[:<duration>]  Key/button hold (default 0.12s)\n\n"
+            "Example:\n"
+            "  python3 playtest_input.py --dry-run wait:1 w:1.5 move:40,-10 left enter"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate and print parsed actions without opening /dev/uinput.",
+    )
+    parser.add_argument(
+        "actions",
+        nargs="*",
+        help="Sequence of actions to execute (wait:<sec>, move:<x>,<y>, <key>[:<sec>]).",
+    )
+    return parser
+
+
+def execute_actions(parsed_actions, device, ecodes_mod, sleep_fn=time.sleep):
+    """Emit validated actions onto an open uinput-compatible device."""
+    # Initial stabilization pause to let game window acquire OS focus. It also gives the desktop time to
+    # notice the new device; events sent in the first moments after creation are often dropped.
+    sleep_fn(1)
+    for action in parsed_actions:
+        kind = action[0]
+        if kind == "wait":
+            sleep_fn(action[1])
+        elif kind == "move":
+            _, x, y = action
+            device.write(ecodes_mod.EV_REL, ecodes_mod.REL_X, x)
+            device.write(ecodes_mod.EV_REL, ecodes_mod.REL_Y, y)
+            # One SYN_REPORT after both axes so the game sees a single diagonal movement.
+            device.syn()
+            sleep_fn(0.2)
+        elif kind == "key":
+            _, ecode_name, duration = action
+            code = getattr(ecodes_mod, ecode_name)
+            # Press key down (value 1), wait, release key up (value 0), and sync.
+            device.write(ecodes_mod.EV_KEY, code, 1)
+            device.syn()
+            try:
+                sleep_fn(duration)
+            finally:
+                device.write(ecodes_mod.EV_KEY, code, 0)
+                device.syn()
+            # Fixed gap between actions to prevent frame-poll merging.
+            sleep_fn(0.25)
+
+
+def run_playtest(argv=None):
     """
     Parses command-line action arguments and delivers hardware inputs to the uinput device.
-    
+
     Architecture & Kernel Invariants:
       1. Virtual Device Initialization:
          Registers an unprivileged user-space input device with EV_KEY (keys/buttons)
@@ -76,93 +228,59 @@ def run_playtest():
          - 'move:<x>,<y>'      : Relative mouse delta injection for aim/camera control.
          - '<key>[:<duration>]': Keydown -> wait -> keyup state cycle with hardware debounce.
 
-    Reads sys.argv[1:] directly (one action per argument). Key names are the suffix of the evdev
-    constant, case-insensitive: "w", "space", "leftshift", "tab"; "left" and "right" mean the mouse
-    buttons BTN_LEFT / BTN_RIGHT. Durations are seconds (default 0.12 s, a short tap).
-
-    Side effects:
-        Creates a virtual input device for the lifetime of the call (it disappears on exit) and sends real
-        input to whichever window currently has focus, so only run it with the game in front.
-
     Raises:
-        AttributeError: for an unknown key name (no matching evdev constant).
-        ValueError: for a malformed number in a wait:/move:/duration field.
+        ValueError: for an unknown key name or malformed wait:/move:/duration field.
     """
+    parser = build_arg_parser()
+    ns = parser.parse_args(sys.argv[1:] if argv is None else argv)
+
+    # Validate all actions upfront before opening /dev/uinput so malformed input never partially runs.
+    parsed_actions = parse_actions(ns.actions)
+
+    if ns.dry_run:
+        print(f"Validated {len(parsed_actions)} action(s) (dry-run):")
+        for idx, action in enumerate(parsed_actions, start=1):
+            if action[0] == "wait":
+                print(f"  {idx}. WAIT {action[1]:.2f}s")
+            elif action[0] == "move":
+                print(f"  {idx}. MOVE dx={action[1]}, dy={action[2]}")
+            elif action[0] == "key":
+                print(f"  {idx}. KEY  {action[1]} ({action[2]:.2f}s)")
+        return 0
+
     # Guard for machines without python-evdev: report and return, so the script never half-runs.
     if not UInput or not e:
         print("evdev module required for live hardware input injection (Linux uinput environment).")
-        return
+        return 1
+
+    if not parsed_actions:
+        return 0
 
     # Initialize the virtual hardware device with keyboard and relative mouse capabilities.
     # The context manager guarantees the device is destroyed on exit, even after an exception, so no
     # stale virtual keyboard stays registered with the kernel.
     try:
-        uinput_cm = UInput({e.EV_KEY: keys, e.EV_REL: [e.REL_X, e.REL_Y, e.REL_WHEEL]}, name='IronFront playtest input')
+        uinput_cm = UInput(
+            {e.EV_KEY: keys, e.EV_REL: [e.REL_X, e.REL_Y, e.REL_WHEEL]},
+            name="IronFront playtest input",
+        )
     except PermissionError:
         print(
             "Permission denied opening /dev/uinput. Grant your user access via a least-privilege udev rule "
             "(for example, adding your account to the 'input' or 'uinput' group) instead of running as root.",
             file=sys.stderr,
         )
-        return
+        return 1
 
     with uinput_cm as device:
-        # Initial stabilization pause to let game window acquire OS focus. It also gives the desktop time to
-        # notice the new device; events sent in the first moments after creation are often dropped.
-        time.sleep(1)
-        for arg in sys.argv[1:]:
-            # Command 1: 'wait:<seconds>' - sleep pause. Used to let animations, loading or movement
-            # finish before the next input, which keeps runs repeatable.
-            if arg.startswith('wait:'):
-                seconds = float(arg.split(':', 1)[1])
-                if not math.isfinite(seconds) or seconds < 0:
-                    raise ValueError(f"Invalid wait duration: {arg!r}")
-                time.sleep(seconds)
-                continue
-
-            # Command 2: 'move:<x>,<y>' - relative mouse look/aim movement
-            if arg.startswith('move:'):
-                # Values are relative mouse "counts" (not pixels); positive x turns right, positive y moves
-                # down. Integers only, because the kernel's relative axes take whole numbers.
-                x, y = map(int, arg.split(':', 1)[1].split(','))
-                device.write(e.EV_REL, e.REL_X, x)
-                device.write(e.EV_REL, e.REL_Y, y)
-
-                # One SYN_REPORT after both axes so the game sees a single diagonal movement rather than
-                # an X step followed by a Y step. The 0.2 s pause lets the camera settle before the next action.
-                device.syn()
-                time.sleep(0.2)
-                continue
-
-            # Command 3: '<key>[:<duration>]' - key press or mouse button click
-            # Padding the split list with the default "0.12" means a bare "w" works as well as "w:2".
-            key, duration_str = (arg.split(':', 1) + ['0.12'])[:2]
-            duration = float(duration_str)
-            if not math.isfinite(duration) or duration < 0:
-                raise ValueError(f"Invalid key duration: {arg!r}")
-
-            # Translate the friendly name to the evdev constant: mouse buttons are BTN_*, everything else KEY_*.
-            attr = 'BTN_' + key.upper() if key.lower() in ('left', 'right') else 'KEY_' + key.upper()
-            code = getattr(e, attr, None)
-            if code is None or code not in keys:
-                raise ValueError(f"Unsupported or unregistered key: {key!r}")
-
-            # Press key down (value 1) and sync hardware event queue. The game must see the key held for
-            # `duration` seconds, which is what makes "w:2" walk forward for two seconds.
-            device.write(e.EV_KEY, code, 1)
-            device.syn()
-            try:
-                time.sleep(duration)
-            finally:
-                # Release key up (value 0) and sync. Always paired with the press above so no key is left stuck down.
-                device.write(e.EV_KEY, code, 0)
-                device.syn()
-
-            # Fixed gap between actions: a short debounce so consecutive presses are not merged or dropped
-            # by games that poll input once per frame.
-            time.sleep(0.25)
+        execute_actions(parsed_actions, device, e)
+    return 0
 
 
 # Entry point; the module can still be imported (for example to check `keys`) without sending any input.
 if __name__ == "__main__":
-    run_playtest()
+    try:
+        sys.exit(run_playtest())
+    except ValueError as err:
+        print(f"Error: {err}", file=sys.stderr)
+        sys.exit(2)

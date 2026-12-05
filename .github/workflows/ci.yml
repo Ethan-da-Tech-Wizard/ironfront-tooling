@@ -2,15 +2,15 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: ["main"]
   pull_request:
-    branches: [main]
+    branches: ["main"]
 
 permissions:
   contents: read
 
 jobs:
-  syntax-check:
+  verify:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -21,7 +21,13 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Bytecode compile check
+      - name: Bytecode syntax check
+        run: python3 -m compileall -q .
+
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: CLI smoke check
         run: |
-          python3 -m compileall -q .
-          python3 -m py_compile playtest_input.py
+          python3 playtest_input.py --help
+          python3 playtest_input.py --dry-run wait:0.5 w:1.5 move:40,-10 left enter
